@@ -1,6 +1,7 @@
 import os
 import random
 import numpy as np
+import networkx as nx
 import scipy.sparse as sp
 import scipy.io as sio
 import torch as th
@@ -56,6 +57,13 @@ def normalize_adj(adj_matrix):
     return adj_matrix.dot(d_mat_inv_sqrt).transpose().dot(d_mat_inv_sqrt).tocoo()
 
 
+def dense_to_one_hot(label_vector, num_classes):
+    num_labels = label_vector.shape[0]
+    index_offset = np.arange(num_labels) * num_classes
+    labels_one_hot = np.zeros((num_labels, num_classes))
+    labels_one_hot.flat[index_offset + label_vector.ravel()] = 1
+    return labels_one_hot
+
 
 def _resolve_data_dir(data_dir=None):
     candidate_dirs = []
@@ -76,7 +84,7 @@ def _resolve_data_dir(data_dir=None):
         if os.path.isdir(d):
             return d
 
-    raise FileNotFoundError(f"Dataset directory not found. Tried: {unique_dirs}")
+    raise FileNotFoundError(f"找不到数据目录，尝试过：{unique_dirs}")
 
 
 def _resolve_mat_path(base_dir, dataset_name):
@@ -97,7 +105,7 @@ def _resolve_mat_path(base_dir, dataset_name):
         if real_name.lower() == target_lower:
             return os.path.join(base_dir, real_name)
 
-    raise FileNotFoundError(f"Dataset file {dataset_name}.mat was not found under directory: {base_dir}")
+    raise FileNotFoundError(f"在目录 {base_dir} 下找不到数据集 {dataset_name}.mat")
 
 
 def load_mat(dataset_name, data_dir=None, train_rate=0.3, val_rate=0.1):
@@ -114,7 +122,7 @@ def load_mat(dataset_name, data_dir=None, train_rate=0.3, val_rate=0.1):
     elif 'label' in data_dict:
         class_labels = data_dict['label']
     else:
-        raise KeyError(f"No label field was found in {file_path}. Supported fields: Label / gnd / label")
+        raise KeyError(f"{file_path} 中未找到标签字段（支持 Label / gnd / label）")
 
     if 'Attributes' in data_dict:
         features_attr = data_dict['Attributes']
@@ -123,7 +131,7 @@ def load_mat(dataset_name, data_dir=None, train_rate=0.3, val_rate=0.1):
     elif 'attr' in data_dict:
         features_attr = data_dict['attr']
     else:
-        raise KeyError(f"No attribute field was found in {file_path}. Supported fields: Attributes / X / attr")
+        raise KeyError(f"{file_path} 中未找到属性字段（支持 Attributes / X / attr）")
 
     if 'Network' in data_dict:
         network_data = data_dict['Network']
@@ -132,7 +140,7 @@ def load_mat(dataset_name, data_dir=None, train_rate=0.3, val_rate=0.1):
     elif 'adj' in data_dict:
         network_data = data_dict['adj']
     else:
-        raise KeyError(f"No adjacency field was found in {file_path}. Supported fields: Network / A / adj")
+        raise KeyError(f"{file_path} 中未找到邻接字段（支持 Network / A / adj）")
 
     adj_mat = sp.csr_matrix(network_data)
 
@@ -159,7 +167,13 @@ def adj_to_dgl_graph(adj_matrix):
 
 
 def generate_rwr_subgraph(dgl_graph, required_size):
-
+    """
+    兼容新版本/旧版本 DGL 的简化子图采样：
+    - 以目标节点为中心
+    - 优先取 1-hop 邻居
+    - 不足时随机补齐
+    - 最后一个位置固定放目标节点
+    """
     try:
         num_nodes = dgl_graph.number_of_nodes()
     except Exception:

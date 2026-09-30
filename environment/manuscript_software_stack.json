@@ -1,0 +1,17 @@
+{
+  "source": "Unified manuscript-reported specification; author request, 1 October 2026",
+  "python": "3.7.1",
+  "pytorch": "1.10.2",
+  "cuda": "11.3",
+  "dgl": "0.4.3post2",
+  "gpu": "NVIDIA GeForce RTX 4090 24 GB",
+  "actual_environment_record_verified": false,
+  "unspecified_historical_versions": [
+    "torch-scatter",
+    "numpy",
+    "scipy",
+    "scikit-learn",
+    "networkx",
+    "tqdm"
+  ]
+}

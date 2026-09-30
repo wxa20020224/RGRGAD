@@ -7,7 +7,7 @@ This is the source code of **RGRGAD**, a routing-guided graph anomaly detection 
 > **CSV dataset download:** [Download `csvdata.zip` (27.5 MB)](https://github.com/LifeisworthlivingWXiao/RGRGAD/releases/download/dataset-v1.0/csvdata.zip)  
 > **Release page:** [dataset-v1.0](https://github.com/LifeisworthlivingWXiao/RGRGAD/releases/tag/dataset-v1.0)
 
-RGRGAD performs unsupervised node-level anomaly detection by using routing-guided structural refinement, including redundancy pruning and neighbor completion, to construct informative graph views for contrastive learning.
+RGRGAD performs unsupervised node-level anomaly detection using an epoch-level curriculum that selects feature-similarity-based relation suppression or routing-guided context completion. The learned gate and matrix C directly modulate the completion branch.
 
 ## Code Structure
 
@@ -72,54 +72,81 @@ During loading, the code applies the following operations:
 - Node attributes are row-normalized before being fed into the model.
 - The adjacency matrix is symmetrically normalized and self-loops are added for graph convolution.
 - Local subgraphs are sampled around each target node for contrastive learning.
-- Node labels are not used during training and are only used for final ROC-AUC evaluation.
+- Labels are used only for final ROC-AUC and PR-metric evaluation, not for hyperparameter or checkpoint selection.
+
+## Main and sensitivity configuration
+
+| Setting | Cora / CiteSeer | ACM / BlogCatalog / PubMed / Reddit |
+|---|---|---|
+| Training epochs | 200 | 100 |
+| Batch size | 300 | 300 |
+| Local subgraph size | 4 | 4 |
+| Inference rounds | 256 | 256 |
+| Learning rate / dimension / degree threshold | 0.001 / 64 / 8 | 0.001 / 64 / 8 |
+| Main alpha / tau | 0.2 / 0.07 | 0.2 / 0.07 |
+| Seeds | 42, 47, 58, 90, 100 | 42, 47, 58, 90, 100 |
+
+Main comparisons and ablations use the dataset-specific budget. One-dimensional sensitivity varies only the investigated parameter. The revised Figure 6 reproduction protocol varies only alpha and tau; all other settings use the same dataset-specific main configuration. The earlier 128/2/100/196 launcher profile is superseded.
 
 ## Usage
 
-Run RGRGAD on Cora:
+When train_epoch is omitted, run.py uses the dataset-specific default. Explicit CLI values override it.
 
-```bash
-python run.py --dataset cora --data_dir ./Data --lr 0.001 --train_epoch 100 --threshold 8 --alpha 0.2 --tau 0.07 --gpu_id 0
-```
+~~~bash
+python run.py --dataset cora --data_dir ./Data --seed 42 --train_epoch 200 --batch_size 300 --subgraph_size 4 --test_rounds 256
+python run_experiments.py --profile main --dry-run
+python run_experiments.py --profile main
+~~~
 
-Run RGRGAD on other datasets by changing the dataset name:
+For one joint-sensitivity cell:
 
-```bash
-python run.py --dataset acm --data_dir ./Data
-python run.py --dataset blogcatalog --data_dir ./Data
-python run.py --dataset citeseer --data_dir ./Data
-python run.py --dataset pubmed --data_dir ./Data
-python run.py --dataset reddit --data_dir ./Data
-```
+~~~bash
+python run_experiments.py --profile joint --datasets cora --seeds 42 47 58 90 100 --alpha 0.1 --tau 0.2 --dry-run
+python run_experiments.py --profile joint --datasets cora --seeds 42 47 58 90 100 --alpha 0.1 --tau 0.2
+~~~
 
-## Requirements
+The joint profile uses batch 300, subgraph size 4, 256 inference rounds and 200/100 training epochs by dataset. It does not infer a historical parameter grid. The command describes the revised reproduction protocol, not proof of how an existing heatmap was generated.
 
-This code requires the following:
+## Routing gate and temporary views
 
-- python>=3.8
-- pyTorch>=1.12.1
-- dgl<=0.4.3
-- numpy>=1.23.5
-- scipy>=1.9.1
-- scikit-learn>=1.2.2
-- torch-scatter>=2.0.9
-- tqdm>=4.64.1
+The gate is Linear(2,16), ReLU, Linear(16,1), sigmoid, and its parameters are included in Adam. Detached pairwise weights are used for augmentation; differentiable gates are recomputed in every mini-batch and trained through the routing-consistency constraint. Categorical graph sampling itself does not propagate gradients.
+
+Suppression uses feature-similarity weights restricted by the implementation adjacency and self-identity. Completion uses C; the main fusion is 0.6 S_feat + 0.2 S_ano + 0.2 R. Auxiliary nodes come from the full graph; a zero-total row uses uniform sampling over all nodes. Refinements are temporary training views; inference uses the original graph.
+
+## Model selection and metrics
+
+The checkpoint minimizes training discrimination loss. Sensitivity results do not select hyperparameters or checkpoints. Five-run main comparisons report mean and sample standard deviation, with 95% confidence intervals in the supplementary table.
+
+ROC-AUC and the reported PR metric are exported as auc and ap. The PR metric uses sklearn.metrics.average_precision_score, the AP formulation explicitly defined in the manuscript, rather than trapezoidal PR integration.
+
+## Software environment
+
+The versions reported in manuscript Section 5.2 are:
+
+| Component | Reported version |
+|---|---|
+| Python | 3.7.1 |
+| PyTorch | 1.10.2 |
+| CUDA | 11.3 |
+| DGL | 0.4.3post2 |
+| GPU | NVIDIA GeForce RTX 4090, 24 GB |
+
+This is the single manuscript/README specification. The earlier Python >=3.8 and PyTorch >=1.12.1 requirements are superseded. requirements.txt pins the two package versions reported in the manuscript. Historical versions of torch-scatter, NumPy, SciPy, scikit-learn, NetworkX and tqdm are not inferred. Use mutually compatible CUDA/PyTorch/DGL/torch-scatter builds.
+
+Capture installed versions without training:
+
+~~~bash
+python capture_environment.py
+python -m pip freeze > environment_actual_requirements.txt
+~~~
+
+The reported specification does not claim an independently verified historical environment export or a tested GPU installation during this update.
 
 ## Output
 
-The program reports the final node-level anomaly detection performance using ROC-AUC:
-
-```text
-====================================
-[RGRGAD] FINAL RESULT
-Dataset    : cora
-Seed       : 1
-Best epoch : xx
-Best loss  : x.xxxxxx
-ROC-AUC    : x.xxxx
-====================================
-```
+run_experiments.py isolates each dataset/seed/configuration, records its command and training log, and requests JSON metrics, scores and curve export. This code update does not run or overwrite experiments.
 
 ## Cite
 
 If this repository is useful for your research, please cite the corresponding paper when it becomes available.
+

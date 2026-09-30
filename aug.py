@@ -1,11 +1,36 @@
 import torch as th
 import torch.nn.functional as F
 from torch_scatter import scatter_add
-from utils import normalize_adj
+from utils import *
 import numpy as np
 import scipy.sparse as sp
 import dgl
 
+
+def safe_multinomial(prob, num_samples=1, device=None):
+    """
+    安全版 multinomial：
+    - 空向量 -> 返回空索引
+    - 全零/非法概率 -> 转均匀分布
+    - 默认 replacement=True，避免候选数过少时报错
+    """
+    if prob is None:
+        return th.empty(0, dtype=th.long, device=device)
+
+    if prob.numel() == 0:
+        dev = prob.device if hasattr(prob, "device") else device
+        return th.empty(0, dtype=th.long, device=dev)
+
+    prob = prob.float().flatten()
+    prob = th.nan_to_num(prob, nan=0.0, posinf=0.0, neginf=0.0)
+
+    s = prob.sum()
+    if s <= 0:
+        prob = th.ones_like(prob) / prob.numel()
+    else:
+        prob = prob / s
+
+    return th.multinomial(prob, num_samples, replacement=True)
 
 
 def drop_node_features(feature_tensor, drop_prob):
@@ -91,11 +116,17 @@ def degree_masking_with_threshold(adj_tensor, node_indices, sim_matrix, max_degr
     return new_row_indices, new_col_indices
 
 
+def get_feature_similarity(embed_set1, embed_set2):
+    embed_set1 = F.normalize(embed_set1)
+    embed_set2 = F.normalize(embed_set2)
+    similarity = th.mm(embed_set1, embed_set2.t())
+    return similarity
+
 
 def get_routing_weight(anomaly_score):
     """
-    anomaly_score: [N], where larger values indicate more anomalous nodes.
-    return: [N, N] routing weight matrix.
+    anomaly_score: [N]，值越大越异常
+    return: [N, N] 的路由权重矩阵
     """
     score_col = anomaly_score.view(-1, 1)
     score_row = anomaly_score.view(1, -1)
@@ -166,7 +197,7 @@ def redundancy_pruning(dgl_graph, adj_dist, sim_matrix, features_input, node_deg
     mix_node_degree = th.LongTensor(mix_node_degree).to(device)
     mask_node_degree = th.LongTensor(mask_node_degree).to(device)
 
-    # Keep the original edges when no low-degree node candidates are available.
+    # 低度节点候选为空时，直接保留原边
     src_nodes, dst_nodes = dgl_graph.edges()
     src_nodes = src_nodes.to(device)
     dst_nodes = dst_nodes.to(device)
@@ -236,7 +267,8 @@ def redundancy_pruning(dgl_graph, adj_dist, sim_matrix, features_input, node_deg
 
 def neighbor_completion(dgl_graph, adj_dist, sim_matrix, ano_sim_matrix, anomaly_score, features_input, node_degrees,
                         feat_drop_prob_1, edge_mask_rate_1, feat_drop_prob_2, edge_mask_rate_2,
-                        degree_threshold, device_id, routing_mode='full', routing_weight_override=None):
+                        degree_threshold, device_id, routing_mode='full', routing_weight_override=None,
+                        routing_fusion='weighted', beta_feat=0.6, beta_ano=0.2, beta_route=0.2):
     feat_v1 = drop_node_features(features_input, feat_drop_prob_1)
     feat_v2 = drop_node_features(features_input, feat_drop_prob_2)
 
@@ -256,15 +288,29 @@ def neighbor_completion(dgl_graph, adj_dist, sim_matrix, ano_sim_matrix, anomaly
     if routing_mode == 'feat_only':
         sim_matrix = feat_sim.clone()
     elif routing_mode == 'feat_ano':
-        sim_matrix = feat_sim * ano_sim_matrix
+        if routing_fusion == 'weighted':
+            sim_matrix = beta_feat * feat_sim + beta_ano * ano_sim_matrix
+        else:
+            sim_matrix = feat_sim * ano_sim_matrix
     elif routing_mode == 'feat_routing':
-        sim_matrix = feat_sim * routing_weight
+        if routing_fusion == 'weighted':
+            sim_matrix = beta_feat * feat_sim + beta_route * routing_weight
+        else:
+            sim_matrix = feat_sim * routing_weight
     elif routing_mode == 'full':
-        sim_matrix = feat_sim * ano_sim_matrix * routing_weight
+        if routing_fusion == 'weighted':
+            sim_matrix = (
+                beta_feat * feat_sim
+                + beta_ano * ano_sim_matrix
+                + beta_route * routing_weight
+            )
+        else:
+            sim_matrix = feat_sim * ano_sim_matrix * routing_weight
     else:
         sim_matrix = feat_sim.clone()
 
     sim_matrix = th.clamp(sim_matrix, 0, 1)
+    sim_matrix = sim_matrix - th.diag_embed(th.diag(sim_matrix))
 
     mix_node_degree = th.LongTensor(mix_node_degree).to(device_id)
     mask_node_degree = th.LongTensor(mask_node_degree).to(device_id)

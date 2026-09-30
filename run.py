@@ -1,9 +1,10 @@
 import os
+import json
 import random
 import argparse
 import numpy as np
 from tqdm import tqdm
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import roc_auc_score, roc_curve, precision_recall_curve, average_precision_score
 
 import torch
 import torch.nn as nn
@@ -15,29 +16,36 @@ import scipy.sparse as sp
 
 from model import Model, RoutingGate
 from utils import load_mat, preprocess_features, adj_to_dgl_graph, normalize_adj, generate_rwr_subgraph
-from aug import redundancy_pruning, neighbor_completion
+from aug import redundancy_pruning, neighbor_completion, drop_node_features
 
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='RGRGAD: Routing-Guided Refinement for Graph Anomaly Detection')
+    parser = argparse.ArgumentParser(description='Routing-Aware Graph Anomaly Detection')
 
     parser.add_argument('--dataset', type=str, default='cora')
     parser.add_argument('--data_dir', type=str, default='./Data', help='Dataset directory')
     parser.add_argument('--exp_name', type=str, default='full_model', help='Experiment name')
+    parser.add_argument('--save_root', type=str, default='.')
+    parser.add_argument('--is_ablation', action='store_true')
+    parser.add_argument('--is_sensitivity', action='store_true')
+    parser.add_argument('--disable_structural_refinement', action='store_true')
+    parser.add_argument('--json_only', action='store_true')
+    parser.add_argument('--json_result_root', type=str, default='final_json_results')
 
     parser.add_argument('--lr', type=float, default=0.001)
-    parser.add_argument('--seed', type=int, default=1)
+    parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--embedding_dim', type=int, default=64)
-    parser.add_argument('--train_epoch', type=int, default=100)
-    parser.add_argument('--test_rounds', type=int, default=196)
-    parser.add_argument('--batch_size', type=int, default=128)
+    parser.add_argument('--train_epoch', type=int, default=None,
+                        help='Training epochs; default 200 for Cora/CiteSeer, 100 for other datasets')
+    parser.add_argument('--test_rounds', type=int, default=256)
+    parser.add_argument('--batch_size', type=int, default=300)
     parser.add_argument('--gpu_id', type=int, default=0)
     parser.add_argument('--fast_cuda', action='store_true')
     parser.add_argument('--amp', action='store_true')
 
-    parser.add_argument('--subgraph_size', type=int, default=2)
+    parser.add_argument('--subgraph_size', type=int, default=4)
     parser.add_argument('--readout', type=str, default='avg')
     parser.add_argument('--neg_sam_rat', type=int, default=1)
     parser.add_argument('--drop_prob', type=float, default=0.0)
@@ -46,14 +54,24 @@ def parse_args():
     parser.add_argument('--threshold', type=int, default=8)
     parser.add_argument('--routing_mode', type=str, default='full',
                         choices=['feat_only', 'feat_ano', 'feat_routing', 'full'])
+    parser.add_argument('--routing_fusion', type=str, default='weighted',
+                        choices=['multiply', 'weighted'])
+    parser.add_argument('--beta_feat', type=float, default=0.6)
+    parser.add_argument('--beta_ano', type=float, default=0.2)
+    parser.add_argument('--beta_route', type=float, default=0.2)
     parser.add_argument('--train_stage', type=str, default='staged',
                         choices=['pruning_only', 'completion_only', 'staged'])
+    parser.add_argument('--deterministic_stage', action='store_true')
+    parser.add_argument('--deterministic_stage_mode', type=str, default='standard',
+                        choices=['standard', 'completion_dominant'])
     parser.add_argument('--routing_warmup', type=int, default=20)
     parser.add_argument('--ema_momentum', type=float, default=0.9)
     parser.add_argument('--curriculum_power', type=float, default=1.0)
 
     parser.add_argument('--alpha', type=float, default=0.2)
     parser.add_argument('--tau', type=float, default=0.07)
+    parser.add_argument('--lambda_intra', type=float, default=1.0)
+    parser.add_argument('--lambda_inter', type=float, default=1.0)
     parser.add_argument('--lambda_gate', type=float, default=0.05)
     parser.add_argument('--lambda_decouple', type=float, default=0.05)
     parser.add_argument('--decouple_margin', type=float, default=1.0)
@@ -62,8 +80,13 @@ def parse_args():
     parser.add_argument('--lambda_proto', type=float, default=0.02)
     parser.add_argument('--lambda_boundary', type=float, default=0.02)
     parser.add_argument('--proto_momentum', type=float, default=0.95)
+    parser.add_argument('--conf_loss_warmup', type=int, default=40)
+    parser.add_argument('--conf_loss_scale', type=float, default=0.2)
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.train_epoch is None:
+        args.train_epoch = 200 if args.dataset.lower() in ('cora', 'citeseer') else 100
+    return args
 
 
 def set_seed(seed, deterministic=True):
@@ -91,6 +114,27 @@ def select_augmentation_stage(epoch, total_epochs, stage_mode, curriculum_power)
     else:
         completion_ratio = ((epoch + 1) / float(total_epochs)) ** curriculum_power
         return random.random() > completion_ratio
+
+
+def select_deterministic_stage(epoch, total_epochs, stage_mode, deterministic_stage_mode='standard'):
+    if stage_mode == 'pruning_only':
+        return 'pruning'
+    if stage_mode == 'completion_only':
+        return 'completion'
+
+    ratio = (epoch + 1) / float(total_epochs)
+
+    if deterministic_stage_mode == 'completion_dominant':
+        if ratio <= 0.20:
+            return 'raw'
+        return 'completion'
+
+    if ratio <= 0.20:
+        return 'raw'
+    elif ratio <= 0.85:
+        return 'completion'
+    else:
+        return 'pruning'
 
 
 def build_subgraph_batch(indices, subg_set, adj_view, feat_view, subgraph_size, feature_size, device):
@@ -126,7 +170,7 @@ def get_confidence_thresholds(pseudo_ano_score, low_q, high_q):
 
 def compute_total_loss(h_v1, h_v2, g_v1, g_v2, logits_v1, logits_v2, batch_labels,
                        pseudo_ano_score, ano_sim_matrix, node_gate, indices, args, device,
-                       conf_low_thr, conf_high_thr, normal_prototype, b_xent, cross_ent_loss):
+                       conf_low_thr, conf_high_thr, normal_prototype, b_xent, cross_ent_loss, epoch):
     loss_dict = {}
 
     loss_anomaly = b_xent(logits_v1, batch_labels) + b_xent(logits_v2, batch_labels)
@@ -180,21 +224,45 @@ def compute_total_loss(h_v1, h_v2, g_v1, g_v2, logits_v1, logits_v2, batch_label
     loss_dict["boundary"] = torch.sum(conf_anomaly_mask * (F.relu(args.decouple_margin - proto_dist) ** 2)) / (
             torch.sum(conf_anomaly_mask) + 1e-12)
 
+    if epoch < args.conf_loss_warmup:
+        lambda_decouple_eff = 0.0
+        lambda_proto_eff = 0.0
+        lambda_boundary_eff = 0.0
+    else:
+        lambda_decouple_eff = args.lambda_decouple * args.conf_loss_scale
+        lambda_proto_eff = args.lambda_proto * args.conf_loss_scale
+        lambda_boundary_eff = args.lambda_boundary * args.conf_loss_scale
+
+    loss_dict["lambda_decouple_eff"] = torch.tensor(lambda_decouple_eff, device=device)
+    loss_dict["lambda_proto_eff"] = torch.tensor(lambda_proto_eff, device=device)
+    loss_dict["lambda_boundary_eff"] = torch.tensor(lambda_boundary_eff, device=device)
+
     loss_dict["total"] = (
-            loss_dict["bce"]
-            + args.alpha * loss_dict["contrastive"]
-            + args.lambda_decouple * loss_dict["decouple"]
+            args.lambda_intra * loss_dict["bce"]
+            + args.alpha * args.lambda_inter * loss_dict["contrastive"]
+            + lambda_decouple_eff * loss_dict["decouple"]
             + args.lambda_gate * loss_dict["routing_gate"]
-            + args.lambda_proto * loss_dict["proto"]
-            + args.lambda_boundary * loss_dict["boundary"]
+            + lambda_proto_eff * loss_dict["proto"]
+            + lambda_boundary_eff * loss_dict["boundary"]
     )
     loss_dict["updated_prototype"] = updated_prototype
     return loss_dict
 
 
-def clone_state_dict_to_cpu(module):
-    """Keep the best model in memory without writing checkpoints to disk."""
-    return {name: tensor.detach().cpu().clone() for name, tensor in module.state_dict().items()}
+def get_output_dirs(args):
+    if args.is_ablation:
+        out_json_dir = os.path.join(args.save_root, 'ablation_json')
+        out_npz_dir = os.path.join(args.save_root, 'ablation_npz')
+    elif args.is_sensitivity:
+        out_json_dir = os.path.join(args.save_root, 'sensitivity_json')
+        out_npz_dir = os.path.join(args.save_root, 'sensitivity_npz')
+    else:
+        out_json_dir = os.path.join(args.save_root, 'jsonresult')
+        out_npz_dir = os.path.join(args.save_root, 'npzresult')
+
+    os.makedirs(out_json_dir, exist_ok=True)
+    os.makedirs(out_npz_dir, exist_ok=True)
+    return out_json_dir, out_npz_dir
 
 
 def main():
@@ -202,8 +270,12 @@ def main():
     set_seed(args.seed, deterministic=(not args.fast_cuda))
 
     device = torch.device(f'cuda:{args.gpu_id}' if torch.cuda.is_available() else 'cpu')
-    print(f'[RGRGAD] dataset={args.dataset} exp={args.exp_name} seed={args.seed}')
-    print(f'[RGRGAD] device={device} mode={args.routing_mode} stage={args.train_stage}')
+    print(f'Dataset: {args.dataset} | Exp: {args.exp_name} | Mode: {args.routing_mode} | Stage: {args.train_stage}')
+    print(f'Using device: {device}')
+
+    save_dir = os.path.join(args.save_root, 'RGRGAD', 'results')
+    os.makedirs(save_dir, exist_ok=True)
+    ckpt_path = os.path.join(save_dir, f'best_model_{args.dataset}_{args.exp_name}.ckpt')
 
     adj_matrix, feat_data, anomaly_labels = load_mat(args.dataset, args.data_dir)
     feat_data, _ = preprocess_features(feat_data)
@@ -245,7 +317,6 @@ def main():
 
     best_loss = 1e9
     best_ep = 0
-    best_gcl_state = None
     num_batches = num_nodes // args.batch_size + 1
 
     ano_sim_matrix = torch.ones((num_nodes, num_nodes), device=device)
@@ -257,10 +328,16 @@ def main():
     print("Precomputing global feature similarity matrix...")
     with torch.no_grad():
         norm_raw_features = F.normalize(feat_data_tensor.squeeze(), p=2, dim=1)
+        # sim_matrix = torch.mm(norm_raw_features, norm_raw_features.t())
+        # 1. 先在 CPU 上计算这个巨大的 N x N 矩阵
         norm_raw_features_cpu = norm_raw_features.cpu()
         sim_matrix_cpu = torch.mm(norm_raw_features_cpu, norm_raw_features_cpu.t())
+
+        # 2. 如果后续代码强烈要求在 GPU 上运行，可以再放回去；
+        # 如果可以，建议后续直接在 CPU 上操作这个 sim_matrix
         sim_matrix = sim_matrix_cpu.to(norm_raw_features.device)
 
+        # 清理内存
         del norm_raw_features_cpu
         torch.cuda.empty_cache()
         sim_matrix = torch.clamp(sim_matrix, 0, 1)
@@ -284,9 +361,11 @@ def main():
                 pseudo_ano_score, args.conf_low_q, args.conf_high_q
             )
 
-            with torch.no_grad():
-                _, learned_routing_weight = routing_gate(pseudo_ano_score, degree_tensor)
-                node_gate_epoch = routing_gate.forward_nodes(pseudo_ano_score, degree_tensor)
+            node_gate_epoch, learned_routing_weight = routing_gate(
+                pseudo_ano_score.detach(),
+                degree_tensor.detach()
+            )
+            learned_routing_weight_for_aug = learned_routing_weight.detach()
 
             epoch_node_loss_buffer = torch.zeros((num_nodes, 1), device=device)
             gcl_model.train()
@@ -297,24 +376,49 @@ def main():
             total_epoch_bce_loss = 0.
             cur_loss_matrix = torch.zeros((num_nodes, 2), device=device)
 
-            do_pruning = select_augmentation_stage(
-                epoch, args.train_epoch, args.train_stage, args.curriculum_power
-            )
-
-            if do_pruning:
-                graph_v1, adj_v1 = dgl_g, adj_matrix_tensor
-                graph_v2, feature_v1, feature_v2, adj_v2 = redundancy_pruning(
-                    dgl_g, adj_tens, sim_matrix, feat_data_tensor.squeeze(),
-                    node_degrees, 0.2, 0.2, args.threshold
-                )
+            if args.disable_structural_refinement:
+                graph_v1 = dgl_g
+                graph_v2 = dgl_g
+                feature_v1 = drop_node_features(feat_data_tensor.squeeze(), 0.2).unsqueeze(0)
+                feature_v2 = drop_node_features(feat_data_tensor.squeeze(), 0.2).unsqueeze(0)
+                adj_v1 = adj_matrix_tensor
+                adj_v2 = adj_matrix_tensor
             else:
-                graph_v1, graph_v2, feature_v1, feature_v2, adj_v1, adj_v2 = neighbor_completion(
-                    dgl_g, adj_tens, sim_matrix, ano_sim_matrix, pseudo_ano_score,
-                    feat_data_tensor.squeeze(), node_degrees,
-                    0.2, 0.2, 0.2, 0.2, args.threshold, device,
-                    routing_mode=args.routing_mode,
-                    routing_weight_override=learned_routing_weight
-                )
+                if args.deterministic_stage:
+                    stage = select_deterministic_stage(
+                        epoch, args.train_epoch, args.train_stage, args.deterministic_stage_mode
+                    )
+                else:
+                    do_pruning = select_augmentation_stage(
+                        epoch, args.train_epoch, args.train_stage, args.curriculum_power
+                    )
+                    stage = 'pruning' if do_pruning else 'completion'
+
+                if stage == 'raw':
+                    graph_v1 = dgl_g
+                    graph_v2 = dgl_g
+                    feature_v1 = drop_node_features(feat_data_tensor.squeeze(), 0.2).unsqueeze(0)
+                    feature_v2 = drop_node_features(feat_data_tensor.squeeze(), 0.2).unsqueeze(0)
+                    adj_v1 = adj_matrix_tensor
+                    adj_v2 = adj_matrix_tensor
+                elif stage == 'pruning':
+                    graph_v1, adj_v1 = dgl_g, adj_matrix_tensor
+                    graph_v2, feature_v1, feature_v2, adj_v2 = redundancy_pruning(
+                        dgl_g, adj_tens, sim_matrix, feat_data_tensor.squeeze(),
+                        node_degrees, 0.2, 0.2, args.threshold
+                    )
+                else:
+                    graph_v1, graph_v2, feature_v1, feature_v2, adj_v1, adj_v2 = neighbor_completion(
+                        dgl_g, adj_tens, sim_matrix, ano_sim_matrix, pseudo_ano_score,
+                        feat_data_tensor.squeeze(), node_degrees,
+                        0.2, 0.2, 0.2, 0.2, args.threshold, device,
+                        routing_mode=args.routing_mode,
+                        routing_weight_override=learned_routing_weight_for_aug,
+                        routing_fusion=args.routing_fusion,
+                        beta_feat=args.beta_feat,
+                        beta_ano=args.beta_ano,
+                        beta_route=args.beta_route
+                    )
 
             subg_set1 = generate_rwr_subgraph(graph_v1, args.subgraph_size)
             subg_set2 = generate_rwr_subgraph(graph_v2, args.subgraph_size)
@@ -349,11 +453,16 @@ def main():
                     logits_v1, h_v1, _, g_v1 = gcl_model(b_feat_v1, b_adj_v1)
                     logits_v2, h_v2, _, g_v2 = gcl_model(b_feat_v2, b_adj_v2)
 
+                    # 每个 batch 重新计算 gate，避免复用同一计算图导致反向传播不稳定。
+                    node_gate_epoch = routing_gate.forward_nodes(
+                        pseudo_ano_score.detach(),
+                        degree_tensor.detach()
+                    )
                     loss_dict = compute_total_loss(
                         h_v1, h_v2, g_v1, g_v2, logits_v1, logits_v2, batch_labels,
                         pseudo_ano_score, ano_sim_matrix, node_gate_epoch, indices,
                         args, device, conf_low_thr, conf_high_thr, normal_prototype,
-                        b_xent, cross_ent_loss
+                        b_xent, cross_ent_loss, epoch
                     )
 
                 normal_prototype = loss_dict["updated_prototype"].detach()
@@ -365,6 +474,7 @@ def main():
                 batch_bce_loss_val = loss_dict["bce"].detach().item()
                 epoch_node_loss_buffer[indices] = loss_dict["bce_raw"][:current_batch_size].detach()
 
+                # [防显存泄漏 OOM 核心修复]
                 cur_loss_matrix[indices] = torch.cat((
                     loss_dict["bce_raw"][:current_batch_size].detach(),
                     loss_dict["bce_raw"][current_batch_size:].detach()
@@ -398,18 +508,27 @@ def main():
             if mean_epoch_bce < best_loss:
                 best_loss = mean_epoch_bce
                 best_ep = epoch
-                best_gcl_state = clone_state_dict_to_cpu(gcl_model)
+                checkpoint = {
+                    'epoch': best_ep,
+                    'gcl_model_state': gcl_model.state_dict(),
+                    'routing_gate_state': routing_gate.state_dict(),
+                    'normal_prototype': normal_prototype.detach().cpu(),
+                    'args': vars(args),
+                    'best_loss': best_loss
+                }
+                torch.save(checkpoint, ckpt_path)
 
             prog_bar.set_postfix(bce_loss=f"{mean_epoch_bce:.4f}")
             prog_bar.update(1)
 
+            # [防显存泄漏 OOM 核心修复]
             if 'graph_v1' in locals():
                 del graph_v1, graph_v2, feature_v1, feature_v2, adj_v1, adj_v2
             torch.cuda.empty_cache()
 
-    print(f'Loading best epoch in memory: {best_ep}')
-    if best_gcl_state is not None:
-        gcl_model.load_state_dict(best_gcl_state)
+    print(f'Loading Best Epoch: {best_ep}')
+    checkpoint = torch.load(ckpt_path, map_location=device)
+    gcl_model.load_state_dict(checkpoint['gcl_model_state'])
     gcl_model.eval()
 
     multi_round_scores = np.zeros((args.test_rounds, num_nodes), dtype=np.float32)
@@ -448,15 +567,188 @@ def main():
 
     final_anomaly_scores = np.mean(multi_round_scores, axis=0)
     auc_result = roc_auc_score(anomaly_labels, final_anomaly_scores)
+    fpr, tpr, thresholds = roc_curve(anomaly_labels, final_anomaly_scores)
+    precision, recall, pr_thresholds = precision_recall_curve(anomaly_labels, final_anomaly_scores)
+    ap_result = average_precision_score(anomaly_labels, final_anomaly_scores)
+
+    labels_np = np.asarray(anomaly_labels).astype(np.int32)
+    scores_np = np.asarray(final_anomaly_scores)
+    K = int(labels_np.sum())
+    topk_indices = np.argsort(scores_np)[-K:] if K > 0 else np.array([], dtype=np.int64)
+    pred_topk = np.zeros_like(labels_np, dtype=np.int32)
+    if K > 0:
+        pred_topk[topk_indices] = 1
+
+    total_anomalies = int(labels_np.sum())
+    tp = int(labels_np[topk_indices].sum()) if K > 0 else 0
+    precision_at_k = tp / float(K) if K > 0 else 0.0
+    recall_at_k = tp / float(total_anomalies) if total_anomalies > 0 else 0.0
+    f1_at_k = 2 * precision_at_k * recall_at_k / (precision_at_k + recall_at_k + 1e-12)
 
     print('====================================')
-    print(f'[RGRGAD] FINAL RESULT')
-    print(f'Dataset    : {args.dataset}')
-    print(f'Seed       : {args.seed}')
-    print(f'Best epoch : {best_ep}')
-    print(f'Best loss  : {best_loss:.6f}')
-    print(f'ROC-AUC    : {auc_result:.4f}')
+    print(f'FINAL AUC ({args.dataset}, {args.exp_name}): {auc_result:.4f}')
     print('====================================')
+
+    # ==========================================
+    # 🌟 [完美修复] 提取最佳模型的全图 Embedding
+    # ==========================================
+    print("正在提取最终的 Node Embeddings...")
+    gcl_model.eval()
+
+    # 提前准备默认值，以防提取完全失败，保证主流程跑完并保存 npz
+    final_embeddings = np.zeros((num_nodes, args.embedding_dim), dtype=np.float32)
+
+    with torch.no_grad():
+        with autocast(enabled=amp_enabled):
+            try:
+                # 修复核心：将全图复制一次，构建 batch_size=2，绕过对比判别器的切片报错
+                dummy_feat = torch.cat([feat_data_tensor, feat_data_tensor], dim=0)
+                dummy_adj = torch.cat([adj_matrix_tensor, adj_matrix_tensor], dim=0)
+
+                _, h_final, _, _ = gcl_model(dummy_feat, dummy_adj)
+
+                # 提取第一份图的特征作为结果
+                if h_final.ndim == 3:
+                    final_embeddings = h_final[0].detach().cpu().numpy()
+                elif h_final.ndim == 2:
+                    final_embeddings = h_final[:num_nodes].detach().cpu().numpy()
+            except Exception as e:
+                print(f"\n⚠️ 伪批次提取失败 ({e})，启用备用策略...")
+                try:
+                    # 如果还是报错，尝试直接调用底层的 gcn 模块（跳过判别器前向）
+                    if hasattr(gcl_model, 'gcn'):
+                        h_final = gcl_model.gcn(feat_data_tensor, adj_matrix_tensor)
+                    elif hasattr(gcl_model, 'embed'):
+                        h_final = gcl_model.embed(feat_data_tensor, adj_matrix_tensor)
+                    else:
+                        raise ValueError("找不到 GCN 提取模块")
+                    final_embeddings = h_final.squeeze().detach().cpu().numpy()
+                except Exception as inner_e:
+                    print(f"⚠️ 提取 Embeddings 彻底失败，使用全 0 矩阵代替以保存 AUC。({inner_e})")
+    # ==========================================
+
+    dataset_lower = args.dataset.lower()
+    if args.json_only:
+        json_root = os.path.join(args.json_result_root, dataset_lower)
+        os.makedirs(json_root, exist_ok=True)
+        json_path = os.path.join(
+            json_root,
+            f"{dataset_lower}_{args.exp_name}_seed{args.seed}.json"
+        )
+
+        result_dict = {
+            "method": "routing_aware",
+            "experiment": args.exp_name,
+            "dataset": dataset_lower,
+            "seed": int(args.seed),
+            "hyperparameters": vars(args),
+            "module_mapping": {
+                "RCE": "Routing Confidence Estimation",
+                "RGSR": "Routing-Guided Structural Refinement",
+                "IAC": "Intra-view Anomaly Contrast",
+                "IRC": "Inter-view Refinement Contrast"
+            },
+            "ablation_design": {
+                "All": "Full model",
+                "w_o_RCE": "Remove routing confidence estimation and use feature-only routing.",
+                "w_o_RGSR": "Remove routing-guided structural refinement and use raw graph views.",
+                "w_o_IAC": "Remove or weaken intra-view anomaly contrast.",
+                "w_o_IRC": "Remove inter-view refinement contrast."
+            },
+            "metrics": {
+                "auc": float(auc_result),
+                "ap": float(ap_result),
+                "precision_at_k": float(precision_at_k),
+                "recall_at_k": float(recall_at_k),
+                "f1_at_k": float(f1_at_k),
+                "k": int(K),
+                "num_nodes": int(num_nodes),
+                "num_anomalies": int(total_anomalies)
+            },
+            "roc_data": {
+                "fpr": fpr.tolist(),
+                "tpr": tpr.tolist(),
+                "thresholds": thresholds.tolist()
+            },
+            "pr_data": {
+                "precision": precision.tolist(),
+                "recall": recall.tolist(),
+                "thresholds": pr_thresholds.tolist()
+            },
+            "rank_data": {
+                "topk_indices": topk_indices.tolist(),
+                "topk_labels": labels_np[topk_indices].astype(int).tolist() if K > 0 else [],
+                "topk_scores": scores_np[topk_indices].astype(float).tolist() if K > 0 else []
+            },
+            "node_data": {
+                "node_indices": list(range(num_nodes)),
+                "labels": labels_np.astype(int).tolist(),
+                "scores": scores_np.astype(float).tolist(),
+                "pred_topk": pred_topk.astype(int).tolist()
+            },
+            "embedding_data": {
+                "shape": list(final_embeddings.shape),
+                "values": final_embeddings.astype(float).tolist()
+            },
+            "plot_ready_data": {
+                "roc_curve": {
+                    "x": fpr.tolist(),
+                    "y": tpr.tolist()
+                },
+                "pr_curve": {
+                    "x": recall.tolist(),
+                    "y": precision.tolist()
+                },
+                "score_histogram": {
+                    "scores": scores_np.astype(float).tolist(),
+                    "labels": labels_np.astype(int).tolist()
+                },
+                "embedding_scatter": {
+                    "embeddings": final_embeddings.astype(float).tolist(),
+                    "labels": labels_np.astype(int).tolist(),
+                    "scores": scores_np.astype(float).tolist()
+                }
+            }
+        }
+
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(result_dict, f, indent=4, ensure_ascii=False)
+
+        print(f"[*] JSON-only result saved -> {json_path}")
+        return
+
+    out_json_dir, out_npz_dir = get_output_dirs(args)
+
+    result_dict = {
+        "method": "routing_aware",
+        "experiment": args.exp_name,
+        "dataset": dataset_lower,
+        "hyperparameters": vars(args),
+        "metrics": {"auc": float(auc_result)},
+        "roc_data": {
+            "fpr": fpr.tolist(),
+            "tpr": tpr.tolist(),
+            "thresholds": thresholds.tolist()
+        }
+    }
+
+    json_path = os.path.join(out_json_dir, f'{dataset_lower}_{args.exp_name}.json')
+    with open(json_path, 'w', encoding='utf-8') as f:
+        json.dump(result_dict, f, indent=4, ensure_ascii=False)
+
+    npz_path = os.path.join(out_npz_dir, f'{dataset_lower}_{args.exp_name}.npz')
+
+    # 将 embeddings 一并打包存入 NPZ 文件中
+    np.savez_compressed(
+        npz_path,
+        scores=final_anomaly_scores.astype(np.float32),
+        labels=np.asarray(anomaly_labels).astype(np.int32),
+        embeddings=final_embeddings
+    )
+
+    print(f"[*] 结果已保存:")
+    print(f"    JSON -> {json_path}")
+    print(f"    NPZ  -> {npz_path} (已包含 embeddings)")
 
 
 if __name__ == '__main__':

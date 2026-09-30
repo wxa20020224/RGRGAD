@@ -1,0 +1,11 @@
+# Versions explicitly reported in manuscript Section 5.2.
+# Use Python 3.7.1 / CUDA 11.3 and compatible GPU package builds.
+# Remaining historical dependency versions have not been inferred.
+torch==1.10.2
+dgl==0.4.3.post2
+torch-scatter
+numpy
+scipy
+scikit-learn
+networkx
+tqdm

@@ -1,0 +1,29 @@
+{
+  "source": "Author instruction, 1 October 2026",
+  "varied": [
+    "alpha",
+    "tau"
+  ],
+  "fixed": {
+    "batch_size": 300,
+    "subgraph_size": 4,
+    "test_rounds": 256,
+    "train_epochs": {
+      "cora": 200,
+      "citeseer": 200,
+      "acm": 100,
+      "blogcatalog": 100,
+      "pubmed": 100,
+      "reddit": 100
+    },
+    "seeds": [
+      42,
+      47,
+      58,
+      90,
+      100
+    ]
+  },
+  "existing_heatmap_run_record_verified": false,
+  "experiments_executed_during_update": false
+}
